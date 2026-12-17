@@ -1,7 +1,9 @@
 import html
+import json
 import os
 import secrets
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -73,6 +75,8 @@ async def call_model(text: str) -> str:
     base_url = get_setting("llm_base_url", DEFAULT_BASE_URL).rstrip("/")
     model = get_setting("llm_model", DEFAULT_MODEL)
     prompt = get_setting("system_prompt", DEFAULT_PROMPT)
+    temperature = float(get_setting("temperature", "0.7"))
+    max_tokens = int(get_setting("max_tokens", "1200"))
     if not api_key:
         return "Ключ модели ещё не задан. Откройте админку и сохраните API-ключ."
 
@@ -83,7 +87,8 @@ async def call_model(text: str) -> str:
             {"role": "system", "content": prompt},
             {"role": "user", "content": text},
         ],
-        "temperature": 0.7,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
     }
     async with httpx.AsyncClient(timeout=90) as client:
         response = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
@@ -144,6 +149,85 @@ async def set_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     set_setting("reply_interval", str(value))
     await update.message.reply_text(f"Интервал сохранён: {value} сек.")
+
+
+async def set_api_key(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    value = " ".join(context.args).strip()
+    if not value:
+        await update.message.reply_text("Использование: /set_api_key ключ")
+        return
+    set_setting("llm_api_key", value)
+    await update.message.reply_text("API-ключ сохранён.")
+
+
+async def set_base_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    value = " ".join(context.args).strip().rstrip("/")
+    if not value.startswith("http"):
+        await update.message.reply_text("Использование: /set_base_url https://.../v1")
+        return
+    set_setting("llm_base_url", value)
+    await update.message.reply_text(f"API URL сохранён: {value}")
+
+
+async def set_temperature(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    try:
+        value = min(2.0, max(0.0, float(context.args[0])))
+    except (IndexError, ValueError):
+        await update.message.reply_text("Использование: /set_temperature 0.7")
+        return
+    set_setting("temperature", str(value))
+    await update.message.reply_text(f"Температура сохранена: {value}")
+
+
+async def set_max_tokens(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    try:
+        value = min(16000, max(100, int(context.args[0])))
+    except (IndexError, ValueError):
+        await update.message.reply_text("Использование: /set_max_tokens 1200")
+        return
+    set_setting("max_tokens", str(value))
+    await update.message.reply_text(f"Лимит токенов сохранён: {value}")
+
+
+async def refresh_free_models(force: bool = False) -> list[str]:
+    cached_at = float(get_setting("free_models_updated", "0"))
+    cached = get_setting("free_models", "")
+    if not force and cached and time.time() - cached_at < 86400:
+        return json.loads(cached)
+    base = get_setting("llm_base_url", DEFAULT_BASE_URL).rstrip("/")
+    models = []
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.get(f"{base}/models")
+            response.raise_for_status()
+            for item in response.json().get("data", []):
+                pricing = item.get("pricing") or {}
+                if str(pricing.get("prompt", "")) in {"0", "0.0", "0.000000"} and str(pricing.get("completion", "")) in {"0", "0.0", "0.000000"}:
+                    models.append(item.get("id", ""))
+    except Exception:
+        return json.loads(cached) if cached else []
+    models = sorted({item for item in models if item})
+    set_setting("free_models", json.dumps(models))
+    set_setting("free_models_updated", str(time.time()))
+    return models
+
+
+async def free_models_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    models = await refresh_free_models(force=True)
+    if not models:
+        await update.message.reply_text("Не удалось получить каталог free-моделей. Проверьте API URL.")
+        return
+    await update.message.reply_text("Free-модели (обновлено сейчас):\n" + "\n".join(models[:50]))
 
 
 async def allow_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -222,6 +306,8 @@ async def admin_page(token: str):
     <label>OpenAI/OpenCode Base URL<input name='base_url' value='{base_url}'></label>
     <label>API-ключ<input type='password' name='api_key' placeholder='Оставьте пустым, чтобы не менять'></label>
     <label>Интервал ответа, секунд<input name='interval' value='{interval}' type='number' min='0' step='0.1'></label>
+    <label>Температура<input name='temperature' value='{html.escape(get_setting("temperature", "0.7"))}' type='number' min='0' max='2' step='0.1'></label>
+    <label>Максимум токенов<input name='max_tokens' value='{html.escape(get_setting("max_tokens", "1200"))}' type='number' min='100' max='16000'></label>
     <label>Разрешённые группы (ID через запятую)<input name='allowed_chats' value='{html.escape(get_setting("allowed_chat_ids", ""))}'></label>
     <button type='submit'>Сохранить настройки</button></form>"""
 
@@ -235,6 +321,8 @@ async def admin_save(
     api_key: str = Form(""),
     interval: str = Form("0"),
     allowed_chats: str = Form(""),
+    temperature: str = Form("0.7"),
+    max_tokens: str = Form("1200"),
 ):
     check_panel(token)
     if prompt.strip(): set_setting("system_prompt", prompt.strip())
@@ -242,6 +330,10 @@ async def admin_save(
     if base_url.strip(): set_setting("llm_base_url", base_url.strip().rstrip("/"))
     if api_key.strip(): set_setting("llm_api_key", api_key.strip())
     try: set_setting("reply_interval", str(max(0, float(interval))))
+    except ValueError: pass
+    try: set_setting("temperature", str(min(2, max(0, float(temperature)))))
+    except ValueError: pass
+    try: set_setting("max_tokens", str(min(16000, max(100, int(max_tokens)))))
     except ValueError: pass
     cleaned = []
     for item in allowed_chats.split(","):
@@ -263,6 +355,11 @@ def build_application() -> Application:
     bot.add_handler(CommandHandler("set_prompt", set_prompt))
     bot.add_handler(CommandHandler("set_model", set_model))
     bot.add_handler(CommandHandler("set_interval", set_interval))
+    bot.add_handler(CommandHandler("set_api_key", set_api_key))
+    bot.add_handler(CommandHandler("set_base_url", set_base_url))
+    bot.add_handler(CommandHandler("set_temperature", set_temperature))
+    bot.add_handler(CommandHandler("set_max_tokens", set_max_tokens))
+    bot.add_handler(CommandHandler("free_models", free_models_command))
     bot.add_handler(CommandHandler("allow_chat", allow_chat))
     bot.add_handler(CommandHandler("deny_chat", deny_chat))
     bot.add_handler(CommandHandler("chats", chats_command))
