@@ -48,6 +48,22 @@ def set_setting(key: str, value: str) -> None:
         conn.commit()
 
 
+def allowed_chat_ids() -> set[int]:
+    raw = get_setting("allowed_chat_ids", "")
+    result = set()
+    for item in raw.split(","):
+        try:
+            if item.strip():
+                result.add(int(item.strip()))
+        except ValueError:
+            continue
+    return result
+
+
+def save_allowed_chat_ids(ids: set[int]) -> None:
+    set_setting("allowed_chat_ids", ",".join(str(item) for item in sorted(ids)))
+
+
 def is_admin(update: Update) -> bool:
     return bool(update.effective_user and update.effective_user.id == ADMIN_ID)
 
@@ -130,9 +146,46 @@ async def set_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(f"Интервал сохранён: {value} сек.")
 
 
+async def allow_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    chat_id = update.effective_chat.id
+    if update.effective_chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await update.message.reply_text("Эту команду нужно выполнить внутри группы.")
+        return
+    ids = allowed_chat_ids()
+    ids.add(chat_id)
+    save_allowed_chat_ids(ids)
+    await update.message.reply_text(f"Группа разрешена: {chat_id}")
+
+
+async def deny_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    chat_id = update.effective_chat.id
+    ids = allowed_chat_ids()
+    ids.discard(chat_id)
+    save_allowed_chat_ids(ids)
+    await update.message.reply_text(f"Группа отключена: {chat_id}")
+
+
+async def chats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    ids = allowed_chat_ids()
+    await update.message.reply_text(
+        "Разрешённые группы:\n" + ("\n".join(map(str, sorted(ids))) if ids else "список пуст")
+    )
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # Privacy rule: ignore every non-admin message in private chats and groups.
     if not is_admin(update) or not update.message or not update.message.text:
+        return
+    if update.effective_chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+        if update.effective_chat.id not in allowed_chat_ids():
+            return
+    elif update.effective_chat.type != ChatType.PRIVATE:
         return
     interval = float(get_setting("reply_interval", "0"))
     if interval:
@@ -169,6 +222,7 @@ async def admin_page(token: str):
     <label>OpenAI/OpenCode Base URL<input name='base_url' value='{base_url}'></label>
     <label>API-ключ<input type='password' name='api_key' placeholder='Оставьте пустым, чтобы не менять'></label>
     <label>Интервал ответа, секунд<input name='interval' value='{interval}' type='number' min='0' step='0.1'></label>
+    <label>Разрешённые группы (ID через запятую)<input name='allowed_chats' value='{html.escape(get_setting("allowed_chat_ids", ""))}'></label>
     <button type='submit'>Сохранить настройки</button></form>"""
 
 
@@ -180,6 +234,7 @@ async def admin_save(
     base_url: str = Form(""),
     api_key: str = Form(""),
     interval: str = Form("0"),
+    allowed_chats: str = Form(""),
 ):
     check_panel(token)
     if prompt.strip(): set_setting("system_prompt", prompt.strip())
@@ -188,6 +243,13 @@ async def admin_save(
     if api_key.strip(): set_setting("llm_api_key", api_key.strip())
     try: set_setting("reply_interval", str(max(0, float(interval))))
     except ValueError: pass
+    cleaned = []
+    for item in allowed_chats.split(","):
+        try:
+            if item.strip(): cleaned.append(str(int(item.strip())))
+        except ValueError:
+            pass
+    set_setting("allowed_chat_ids", ",".join(sorted(set(cleaned), key=int)))
     return RedirectResponse(f"/admin/{token}", status_code=303)
 
 
@@ -201,6 +263,9 @@ def build_application() -> Application:
     bot.add_handler(CommandHandler("set_prompt", set_prompt))
     bot.add_handler(CommandHandler("set_model", set_model))
     bot.add_handler(CommandHandler("set_interval", set_interval))
+    bot.add_handler(CommandHandler("allow_chat", allow_chat))
+    bot.add_handler(CommandHandler("deny_chat", deny_chat))
+    bot.add_handler(CommandHandler("chats", chats_command))
     bot.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     return bot
 
