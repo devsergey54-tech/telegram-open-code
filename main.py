@@ -79,6 +79,7 @@ async def call_model(text: str) -> str:
     max_tokens = int(get_setting("max_tokens", "1200"))
     if not api_key:
         return "Ключ модели ещё не задан. Откройте админку и сохраните API-ключ."
+    await refresh_free_models()
 
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     payload = {

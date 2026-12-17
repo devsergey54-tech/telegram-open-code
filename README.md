@@ -18,7 +18,9 @@ Telegram-бот на Python для общения в группах и личн�
 
 ## Команды администратора
 
-`/settings`, `/set_prompt текст`, `/set_model имя-модели`, `/set_interval секунды`.
+`/settings`, `/set_prompt текст`, `/set_model имя-модели`, `/set_interval секунды`, `/set_api_key ключ`, `/set_base_url https://.../v1`, `/set_temperature 0.7`, `/set_max_tokens 1200`, `/free_models`.
+
+`/free_models` получает каталог через OpenAI-compatible endpoint, оставляет только модели с нулевой стоимостью prompt и completion и обновляет кэш не чаще одного раза в 24 часа. Веб-админка также позволяет менять промпт, модель, OpenCode/OpenAI Base URL, API-ключ, интервал, температуру, лимит токенов и список групп.
 
 Никому, кроме `ADMIN_ID`, бот не отвечает — в том числе в групповых чатах.
 
