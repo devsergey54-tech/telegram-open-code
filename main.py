@@ -10,9 +10,9 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI, Form, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatType
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 ADMIN_ID = int(os.getenv("ADMIN_ID", "6409343311"))
 DB_PATH = Path(os.getenv("SETTINGS_DB", "data/settings.db"))
@@ -98,12 +98,73 @@ async def call_model(text: str) -> str:
     return data["choices"][0]["message"]["content"].strip()
 
 
+def admin_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Проверить API", callback_data="admin:test"), InlineKeyboardButton("Free-модели", callback_data="admin:free")],
+        [InlineKeyboardButton("Выбрать модель", callback_data="admin:model"), InlineKeyboardButton("Настройки", callback_data="admin:settings")],
+        [InlineKeyboardButton("Изменить промпт", callback_data="admin:prompt"), InlineKeyboardButton("Добавить эту группу", callback_data="admin:allow")],
+        [InlineKeyboardButton("Установить API-ключ", callback_data="admin:key"), InlineKeyboardButton("Показать группы", callback_data="admin:chats")],
+    ])
+
+
+async def test_connection(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str:
+    api_key = get_setting("llm_api_key", os.getenv("LLM_API_KEY", ""))
+    base = get_setting("llm_base_url", DEFAULT_BASE_URL).rstrip("/")
+    if not api_key:
+        return "API-ключ не задан. Нажмите «Установить API-ключ»."
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.get(f"{base}/models", headers={"Authorization": f"Bearer {api_key}"})
+            response.raise_for_status()
+            models = response.json().get("data", [])
+        free = await refresh_free_models(force=True)
+        return f"Подключение работает. Доступно моделей: {len(models)}; бесплатных: {len(free)}.\nEndpoint: {base}"
+    except Exception as exc:
+        return f"Ошибка подключения: {exc.__class__.__name__}: {exc}"
+
+
+async def admin_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not is_admin(update):
+        return
+    await query.answer()
+    action = query.data.split(":", 1)[1]
+    if action == "test":
+        await query.edit_message_text(await test_connection(update, context), reply_markup=admin_keyboard())
+    elif action == "free":
+        models = await refresh_free_models(force=True)
+        text = "Free-модели не найдены." if not models else "Free-модели:\n" + "\n".join(models[:50])
+        await query.edit_message_text(text, reply_markup=admin_keyboard())
+    elif action == "settings":
+        await query.edit_message_text(
+            f"Модель: {get_setting("llm_model", DEFAULT_MODEL)}\n"
+            f"Интервал: {get_setting("reply_interval", "0")} сек.\n"
+            f"Температура: {get_setting("temperature", "0.7")}\n"
+            f"Лимит токенов: {get_setting("max_tokens", "1200")}\n"
+            f"Групп: {len(allowed_chat_ids())}", reply_markup=admin_keyboard())
+    elif action == "chats":
+        ids = allowed_chat_ids()
+        await query.edit_message_text("Разрешённые группы:\n" + ("\n".join(map(str, sorted(ids))) if ids else "список пуст"), reply_markup=admin_keyboard())
+    elif action == "allow":
+        if update.effective_chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+            ids = allowed_chat_ids(); ids.add(update.effective_chat.id); save_allowed_chat_ids(ids)
+            message = f"Группа добавлена: {update.effective_chat.id}"
+        else:
+            message = "Нажмите эту кнопку внутри нужной группы."
+        await query.edit_message_text(message, reply_markup=admin_keyboard())
+    elif action in ("prompt", "key", "model"):
+        context.user_data["pending_admin_action"] = action
+        labels = {"prompt": "Отправьте новым сообщением системный промпт:", "key": "Отправьте API-ключ следующим сообщением:", "model": "Отправьте ID модели следующим сообщением:"}
+        await query.edit_message_text(labels[action], reply_markup=admin_keyboard())
+
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update):
         return
     await update.message.reply_text(
-        "Бот активен. Я отвечаю только главному администратору.\n"
-        "Команды: /settings, /set_prompt текст, /set_model модель, /set_interval секунды"
+        "Бот активен. Управление доступно только главному администратору.",
+        reply_markup=admin_keyboard(),
     )
 
 
@@ -207,7 +268,8 @@ async def refresh_free_models(force: bool = False) -> list[str]:
     models = []
     try:
         async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.get(f"{base}/models")
+            headers = {"Authorization": f"Bearer {get_setting("llm_api_key", os.getenv("LLM_API_KEY", ""))}"}
+            response = await client.get(f"{base}/models", headers=headers)
             response.raise_for_status()
             for item in response.json().get("data", []):
                 pricing = item.get("pricing") or {}
@@ -266,6 +328,16 @@ async def chats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # Privacy rule: ignore every non-admin message in private chats and groups.
     if not is_admin(update) or not update.message or not update.message.text:
+        return
+    pending = context.user_data.pop("pending_admin_action", None)
+    if pending:
+        value = update.message.text.strip()
+        if pending == "prompt":
+            set_setting("system_prompt", value); await update.message.reply_text("Промпт сохранён.", reply_markup=admin_keyboard())
+        elif pending == "key":
+            set_setting("llm_api_key", value); await update.message.reply_text("API-ключ сохранён. Нажмите «Проверить API».", reply_markup=admin_keyboard())
+        elif pending == "model":
+            set_setting("llm_model", value); await update.message.reply_text(f"Модель сохранена: {value}", reply_markup=admin_keyboard())
         return
     if update.effective_chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
         if update.effective_chat.id not in allowed_chat_ids():
@@ -357,6 +429,7 @@ def build_application() -> Application:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is required")
     bot = Application.builder().token(token).build()
     bot.add_handler(CommandHandler("start", start))
+    bot.add_handler(CallbackQueryHandler(admin_button, pattern=r"^admin:"))
     bot.add_handler(CommandHandler("settings", settings_command))
     bot.add_handler(CommandHandler("set_prompt", set_prompt))
     bot.add_handler(CommandHandler("set_model", set_model))
