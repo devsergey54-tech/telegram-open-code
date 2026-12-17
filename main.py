@@ -298,12 +298,17 @@ async def admin_page(token: str):
     model = html.escape(get_setting("llm_model", DEFAULT_MODEL))
     base_url = html.escape(get_setting("llm_base_url", DEFAULT_BASE_URL))
     interval = html.escape(get_setting("reply_interval", "0"))
+    free_options = "".join(
+        f"<option value='{html.escape(item)}'></option>"
+        for item in await refresh_free_models()
+    )
     return f"""<!doctype html><meta charset='utf-8'><title>Telegram Open Code</title>
     <style>body{{font:16px system-ui;max-width:760px;margin:40px auto;padding:0 16px}}label{{display:block;margin-top:16px;font-weight:600}}input,textarea{{width:100%;padding:10px;box-sizing:border-box}}textarea{{min-height:140px}}button{{margin-top:20px;padding:11px 18px}}</style>
     <h1>Telegram Open Code</h1><p>Доступ разрешён только по секретной ссылке администратора.</p>
     <form method='post' action='/admin/{token}'>
     <label>Системный промпт<textarea name='prompt'>{prompt}</textarea></label>
-    <label>Модель<input name='model' value='{model}'></label>
+    <label>Модель (free-каталог)<input name='model' value='{model}' list='free-models'></label>
+    <datalist id='free-models'>{free_options}</datalist>
     <label>OpenAI/OpenCode Base URL<input name='base_url' value='{base_url}'></label>
     <label>API-ключ<input type='password' name='api_key' placeholder='Оставьте пустым, чтобы не менять'></label>
     <label>Интервал ответа, секунд<input name='interval' value='{interval}' type='number' min='0' step='0.1'></label>
