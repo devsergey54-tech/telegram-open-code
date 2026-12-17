@@ -1,0 +1,219 @@
+import html
+import os
+import secrets
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, Form, HTTPException
+from fastapi.responses import HTMLResponse, RedirectResponse
+from telegram import Update
+from telegram.constants import ChatType
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+
+ADMIN_ID = int(os.getenv("ADMIN_ID", "6409343311"))
+DB_PATH = Path(os.getenv("SETTINGS_DB", "data/settings.db"))
+PANEL_TOKEN = os.getenv("ADMIN_PANEL_TOKEN", "")
+DEFAULT_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1")
+DEFAULT_MODEL = os.getenv("LLM_MODEL", "gpt-4o-mini")
+DEFAULT_PROMPT = os.getenv(
+    "SYSTEM_PROMPT",
+    "Ты полезный русскоязычный ассистент. Отвечай кратко, точно и по делу.",
+)
+
+
+def db():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )
+    return conn
+
+
+def get_setting(key: str, default: str = "") -> str:
+    with closing(db()) as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_setting(key: str, value: str) -> None:
+    with closing(db()) as conn:
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        conn.commit()
+
+
+def is_admin(update: Update) -> bool:
+    return bool(update.effective_user and update.effective_user.id == ADMIN_ID)
+
+
+async def call_model(text: str) -> str:
+    api_key = get_setting("llm_api_key", os.getenv("LLM_API_KEY", ""))
+    base_url = get_setting("llm_base_url", DEFAULT_BASE_URL).rstrip("/")
+    model = get_setting("llm_model", DEFAULT_MODEL)
+    prompt = get_setting("system_prompt", DEFAULT_PROMPT)
+    if not api_key:
+        return "Ключ модели ещё не задан. Откройте админку и сохраните API-ключ."
+
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": text},
+        ],
+        "temperature": 0.7,
+    }
+    async with httpx.AsyncClient(timeout=90) as client:
+        response = await client.post(f"{base_url}/chat/completions", headers=headers, json=payload)
+        response.raise_for_status()
+        data = response.json()
+    return data["choices"][0]["message"]["content"].strip()
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    await update.message.reply_text(
+        "Бот активен. Я отвечаю только главному администратору.\n"
+        "Команды: /settings, /set_prompt текст, /set_model модель, /set_interval секунды"
+    )
+
+
+async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    prompt = get_setting("system_prompt", DEFAULT_PROMPT)
+    model = get_setting("llm_model", DEFAULT_MODEL)
+    interval = get_setting("reply_interval", "0")
+    await update.message.reply_text(
+        f"Модель: {model}\nИнтервал: {interval} сек.\nСистемный промпт: {prompt}"
+    )
+
+
+async def set_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    value = " ".join(context.args).strip()
+    if not value:
+        await update.message.reply_text("Использование: /set_prompt новый системный промпт")
+        return
+    set_setting("system_prompt", value)
+    await update.message.reply_text("Системный промпт сохранён.")
+
+
+async def set_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    value = " ".join(context.args).strip()
+    if not value:
+        await update.message.reply_text("Использование: /set_model название-модели")
+        return
+    set_setting("llm_model", value)
+    await update.message.reply_text(f"Модель сохранена: {value}")
+
+
+async def set_interval(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    try:
+        value = max(0, float(context.args[0]))
+    except (IndexError, ValueError):
+        await update.message.reply_text("Использование: /set_interval 2")
+        return
+    set_setting("reply_interval", str(value))
+    await update.message.reply_text(f"Интервал сохранён: {value} сек.")
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # Privacy rule: ignore every non-admin message in private chats and groups.
+    if not is_admin(update) or not update.message or not update.message.text:
+        return
+    interval = float(get_setting("reply_interval", "0"))
+    if interval:
+        import asyncio
+        await asyncio.sleep(interval)
+    try:
+        answer = await call_model(update.message.text)
+    except Exception as exc:
+        answer = f"Ошибка обращения к модели: {exc.__class__.__name__}"
+    await update.message.reply_text(answer)
+
+
+app = FastAPI(title="Telegram Open Code Admin")
+
+
+def check_panel(token: str) -> None:
+    if not PANEL_TOKEN or not secrets.compare_digest(token, PANEL_TOKEN):
+        raise HTTPException(status_code=404)
+
+
+@app.get("/admin/{token}", response_class=HTMLResponse)
+async def admin_page(token: str):
+    check_panel(token)
+    prompt = html.escape(get_setting("system_prompt", DEFAULT_PROMPT))
+    model = html.escape(get_setting("llm_model", DEFAULT_MODEL))
+    base_url = html.escape(get_setting("llm_base_url", DEFAULT_BASE_URL))
+    interval = html.escape(get_setting("reply_interval", "0"))
+    return f"""<!doctype html><meta charset='utf-8'><title>Telegram Open Code</title>
+    <style>body{{font:16px system-ui;max-width:760px;margin:40px auto;padding:0 16px}}label{{display:block;margin-top:16px;font-weight:600}}input,textarea{{width:100%;padding:10px;box-sizing:border-box}}textarea{{min-height:140px}}button{{margin-top:20px;padding:11px 18px}}</style>
+    <h1>Telegram Open Code</h1><p>Доступ разрешён только по секретной ссылке администратора.</p>
+    <form method='post' action='/admin/{token}'>
+    <label>Системный промпт<textarea name='prompt'>{prompt}</textarea></label>
+    <label>Модель<input name='model' value='{model}'></label>
+    <label>OpenAI/OpenCode Base URL<input name='base_url' value='{base_url}'></label>
+    <label>API-ключ<input type='password' name='api_key' placeholder='Оставьте пустым, чтобы не менять'></label>
+    <label>Интервал ответа, секунд<input name='interval' value='{interval}' type='number' min='0' step='0.1'></label>
+    <button type='submit'>Сохранить настройки</button></form>"""
+
+
+@app.post("/admin/{token}")
+async def admin_save(
+    token: str,
+    prompt: str = Form(""),
+    model: str = Form(""),
+    base_url: str = Form(""),
+    api_key: str = Form(""),
+    interval: str = Form("0"),
+):
+    check_panel(token)
+    if prompt.strip(): set_setting("system_prompt", prompt.strip())
+    if model.strip(): set_setting("llm_model", model.strip())
+    if base_url.strip(): set_setting("llm_base_url", base_url.strip().rstrip("/"))
+    if api_key.strip(): set_setting("llm_api_key", api_key.strip())
+    try: set_setting("reply_interval", str(max(0, float(interval))))
+    except ValueError: pass
+    return RedirectResponse(f"/admin/{token}", status_code=303)
+
+
+def build_application() -> Application:
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    if not token:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is required")
+    bot = Application.builder().token(token).build()
+    bot.add_handler(CommandHandler("start", start))
+    bot.add_handler(CommandHandler("settings", settings_command))
+    bot.add_handler(CommandHandler("set_prompt", set_prompt))
+    bot.add_handler(CommandHandler("set_model", set_model))
+    bot.add_handler(CommandHandler("set_interval", set_interval))
+    bot.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    return bot
+
+
+if __name__ == "__main__":
+    import asyncio
+    import uvicorn
+    async def run():
+        telegram_app = build_application()
+        await telegram_app.initialize()
+        await telegram_app.start()
+        await telegram_app.updater.start_polling()
+        config = uvicorn.Config(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
+        server = uvicorn.Server(config)
+        await server.serve()
+    asyncio.run(run())
